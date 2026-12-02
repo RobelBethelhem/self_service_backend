@@ -26,6 +26,8 @@ import AnnouncementRoutes from "./routes/rms/Announcement.js"
 import HrisReportRoutes from "./routes/rms/HrisReport.js"
 import FaqRoutes from "./routes/rms/Faq.js"
 import ProfileRoutes from "./routes/rms/Profile.js"
+import MedicalClaimRoutes from "./routes/rms/MedicalClaim.js"
+import ZemenAiRoutes from "./routes/rms/ZemenAi.js"
 // Exit clearance — independent module; see routes/rms/Clearance.js.
 import ClearanceRoutes from "./routes/rms/Clearance.js"
 import { startScheduler as startClearanceScheduler } from "./utils/rms/clearanceService.js"
@@ -905,6 +907,8 @@ app.use("/zbss/api/users", userRoutes);
   app.use("/zbss/api/hris-report", HrisReportRoutes);
   app.use("/zbss/api/faq", FaqRoutes);
   app.use("/zbss/api/profile", ProfileRoutes);
+  app.use("/zbss/api/medical-claim", MedicalClaimRoutes);
+  app.use("/zbss/api/ai", ZemenAiRoutes);
   app.use("/zbss/api/clearance", ClearanceRoutes);
 
  
