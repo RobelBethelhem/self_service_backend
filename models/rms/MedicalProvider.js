@@ -25,6 +25,14 @@ const medicalProviderSchema = new Schema({
         required: true,
         trim: true
     },
+    // Which list the provider belongs to on the Medical request form. Rows
+    // saved before this field existed have none; the portal then falls back
+    // to the old short-code rule (1-36 and 49-51 = Addis Ababa) until an admin
+    // saves them with a type.
+    location_type: {
+        type: String,
+        enum: ["addis_ababa", "outside_addis"]
+    },
     TimeStamp: {
         type: Date,
         default: Date.now

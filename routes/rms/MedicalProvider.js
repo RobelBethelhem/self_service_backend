@@ -1,4 +1,5 @@
 import { Router } from "express";
+import mongoose from "mongoose";
 import auth from "../../middleware/rms/auth.js";
 import roleCheck from "../../middleware/rms/roleCheck.js";
 import MedicalProvider from "../../models/rms/MedicalProvider.js";
@@ -187,6 +188,34 @@ router.delete("/delete_medical_provider/:id", auth, roleCheck(["admin"]), async 
       data: deletedProvider
     });
 
+  } catch (e) {
+    console.log(e);
+    res.status(500).json({ error: true, message: "Internal Server Error" });
+  }
+});
+
+// PATCH: Set the location type on many providers at once. Used to store the
+// types of providers created before the field existed in one step.
+router.patch("/bulk_location_type", auth, roleCheck(["admin"]), async (req, res) => {
+  try {
+    const items = Array.isArray(req.body && req.body.items) ? req.body.items : [];
+    const TYPES = ["addis_ababa", "outside_addis"];
+    const valid = items.filter(
+      (i) => i && mongoose.Types.ObjectId.isValid(String(i.id || "")) && TYPES.includes(i.location_type)
+    );
+    if (!valid.length || valid.length !== items.length || valid.length > 500) {
+      return res.status(400).json({ error: true, message: "Send up to 500 items of { id, location_type }" });
+    }
+    const result = await MedicalProvider.bulkWrite(
+      valid.map((i) => ({
+        updateOne: { filter: { _id: i.id }, update: { $set: { location_type: i.location_type } } },
+      }))
+    );
+    res.status(200).json({
+      error: false,
+      message: `Location type saved for ${result.modifiedCount} provider(s)`,
+      modified: result.modifiedCount,
+    });
   } catch (e) {
     console.log(e);
     res.status(500).json({ error: true, message: "Internal Server Error" });

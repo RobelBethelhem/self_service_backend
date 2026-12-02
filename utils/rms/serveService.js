@@ -96,7 +96,9 @@ const medicalProvider_BodyValidation = (body) => {
     short_code: Joi.string().required().label("short_code"),
     medical_institution: Joi.string().required().label("medical_institution"),
     location: Joi.string().required().label("location"),
-    telephone_no: Joi.string().required().label("telephone_no")
+    telephone_no: Joi.string().required().label("telephone_no"),
+    location_type: Joi.string().valid("addis_ababa", "outside_addis").required().label("location_type")
+      .messages({ "any.required": "Please choose whether the provider is in Addis Ababa or outside Addis Ababa" })
   });
   return schema.validate(body);
 };
