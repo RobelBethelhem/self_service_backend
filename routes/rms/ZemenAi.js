@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { execFile } from "child_process";
 import crypto from "crypto";
 import dns from "dns";
 import fs from "fs";
@@ -23,14 +24,17 @@ import roleCheck from "../../middleware/rms/roleCheck.js";
 //   ZEMEN_AI_ADDRESS        IP to connect to (e.g. 10.1.1.143) when this server's
 //                           DNS does not know the name; the certificate is still
 //                           checked against the name in ZEMEN_AI_URL
-//   ZEMEN_AI_CA_FILE        PEM file with extra CA certificates to trust
+//   ZEMEN_AI_CA_FILE        one more certificate file to trust (PEM or DER); the
+//                           usual place is the certs folder, which needs no setting
 //   ZEMEN_AI_TLS_INSECURE   "true" skips the certificate check — last resort only
 //
 // Certificates: Node does not read the Windows certificate store by default,
 // so a certificate issued by the bank's own CA — or one whose server leaves
 // out the intermediate, which browsers quietly fill in — fails here while it
-// works in a browser. The relay therefore trusts Node's built-in list plus the
-// Windows store (Node 22.15+), plus ZEMEN_AI_CA_FILE. When Zemen AI sends its
+// works in a browser. The relay therefore trusts Node's built-in list, this
+// server's Windows store (natively on Node 22.15+, through PowerShell before),
+// and every certificate in the backend's certs folder — the place for the
+// bank's own Active Directory CA. When Zemen AI sends its
 // certificate without the intermediate CA that issued it ("unable to verify
 // the first certificate"), the relay downloads that intermediate from the
 // address written in the certificate, exactly as browsers do — see
@@ -126,7 +130,135 @@ const insecureMode = () => process.env.ZEMEN_AI_TLS_INSECURE === "true";
 // Intermediate CA certificates downloaded by completeChain: { pem, fingerprint, name, url }.
 const fetched = [];
 
-// Node's own list + the Windows store + ZEMEN_AI_CA_FILE.
+const cnOf = (dn) => {
+    const text = String(dn || "");
+    const match = /(?:^|\n)CN=([^\n]+)/.exec(text);
+    return match ? match[1] : text.split("\n")[0];
+};
+
+// --- The bank's own CA certificates, kept with the code ----------------------
+//
+// Zemen AI's certificate is issued by the bank's Active Directory CA
+// ("zemenbank-MBDCP04-CA"). No public list contains it; bank PCs trust it
+// because domain policy installs it in Windows — which is why Zemen AI opens
+// fine in a browser there. Every .pem, .crt or .cer file in the backend's
+// certs folder is trusted here (Base-64 or DER, the two formats Windows and
+// browsers export), plus ZEMEN_AI_CA_FILE if set. Only certificates are read;
+// never put a private key there.
+const CERTS_DIR = path.join(APP_ROOT, "certs");
+
+// Every certificate in a file, as PEM: one or many PEM blocks, or one DER.
+const readCertFile = (file) => {
+    const buf = fs.readFileSync(file);
+    const blocks = buf.toString("latin1").match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g);
+    return (blocks || [buf]).map((b) => new crypto.X509Certificate(b).toString());
+};
+
+// What was read, for GET /diagnose: [{ file, names, error }].
+let localCAs = [];
+const loadLocalCAs = () => {
+    const files = [];
+    try {
+        for (const name of fs.readdirSync(CERTS_DIR).sort()) {
+            if (/\.(pem|crt|cer)$/i.test(name)) files.push({ shown: `certs/${name}`, full: path.join(CERTS_DIR, name) });
+        }
+    } catch (e) {
+        // no certs folder
+    }
+    const extra = process.env.ZEMEN_AI_CA_FILE;
+    if (extra) files.push({ shown: extra, full: path.resolve(APP_ROOT, extra) });
+    const pems = [];
+    localCAs = files.map(({ shown, full }) => {
+        try {
+            const certs = readCertFile(full);
+            pems.push(...certs);
+            return { file: shown, names: certs.map((p) => cnOf(new crypto.X509Certificate(p).subject)) };
+        } catch (e) {
+            console.error(`[ai] certificate file ${shown} could not be read:`, e.message);
+            return { file: shown, names: [], error: e.code === "ENOENT" ? "file not found" : e.message };
+        }
+    });
+    return pems;
+};
+
+// --- This server's Windows certificate store --------------------------------
+//
+// Trusted Root and Intermediate CAs of the local machine — where domain policy
+// puts the bank's CA on a domain-joined server. Node 22.15+ reads the store
+// itself (getCACertificates("system")); on older Node the relay reads it once
+// through PowerShell, the first time a certificate cannot be verified.
+const POWERSHELL = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+const STORE_SCRIPT =
+    "$ErrorActionPreference = 'SilentlyContinue'; foreach ($s in 'Root', 'CA') { Get-ChildItem -Path ('Cert:\\LocalMachine\\' + $s) | ForEach-Object { [Convert]::ToBase64String($_.RawData) } }";
+
+const namesOf = (pems) =>
+    new Set(
+        pems.map((p) => {
+            try {
+                return cnOf(new crypto.X509Certificate(p).subject);
+            } catch (e) {
+                return "";
+            }
+        })
+    );
+
+// { source: "node" | "powershell" | "none", count, names, pems (to add), error }
+let windowsStore = null;
+let windowsLoading = null;
+const loadWindowsStore = () => {
+    if (windowsStore) return Promise.resolve(windowsStore);
+    if (windowsLoading) return windowsLoading;
+    windowsLoading = new Promise((resolve) => {
+        const done = (store) => {
+            windowsStore = store;
+            windowsLoading = null;
+            if (store.pems.length) resetTls();
+            resolve(store);
+        };
+        if (process.platform !== "win32") return done({ source: "none", count: 0, names: new Set(), pems: [] });
+        if (typeof tls.getCACertificates === "function") {
+            try {
+                const pems = tls.getCACertificates("system");
+                // Already part of trustedCAs(); kept only to answer "is it there?".
+                return done({ source: "node", count: pems.length, names: namesOf(pems), pems: [] });
+            } catch (e) {
+                // fall through to PowerShell
+            }
+        }
+        return execFile(
+            POWERSHELL,
+            ["-NoProfile", "-NonInteractive", "-Command", STORE_SCRIPT],
+            { timeout: 30000, windowsHide: true, maxBuffer: 32 * 1024 * 1024 },
+            (err, stdout) => {
+                if (err) {
+                    console.error("[ai] could not read the Windows certificate store:", err.message);
+                    return done({
+                        source: "powershell",
+                        count: 0,
+                        names: new Set(),
+                        pems: [],
+                        error: err.killed ? "PowerShell took longer than 30 s" : err.message.split("\n")[0].slice(0, 160),
+                    });
+                }
+                const pems = [];
+                for (const line of String(stdout).split(/\r?\n/)) {
+                    const b64 = line.trim();
+                    if (!b64) continue;
+                    try {
+                        pems.push(new crypto.X509Certificate(Buffer.from(b64, "base64")).toString());
+                    } catch (e) {
+                        // not a certificate
+                    }
+                }
+                return done({ source: "powershell", count: pems.length, names: namesOf(pems), pems });
+            }
+        );
+    });
+    return windowsLoading;
+};
+
+// Node's own list + the Windows store + the certs folder / ZEMEN_AI_CA_FILE
+// + downloaded intermediates.
 const trustedCAs = () => {
     const list = [];
     try {
@@ -140,14 +272,8 @@ const trustedCAs = () => {
         console.warn("[ai] could not read the system certificate store:", e.message);
         list.push(...tls.rootCertificates);
     }
-    const file = process.env.ZEMEN_AI_CA_FILE;
-    if (file) {
-        try {
-            list.push(fs.readFileSync(file, "utf8"));
-        } catch (e) {
-            console.error(`[ai] ZEMEN_AI_CA_FILE ${file} could not be read:`, e.message);
-        }
-    }
+    if (windowsStore) list.push(...windowsStore.pems);
+    list.push(...loadLocalCAs());
     list.push(...fetched.map((f) => f.pem));
     return Array.from(new Set(list));
 };
@@ -236,7 +362,9 @@ const explain = (err, url) => {
         return `The portal server cannot connect to ${host} on port ${port} (${code || "timed out"}). A firewall between the portal server and Zemen AI is the usual cause.`;
     }
     if (stage === "tls") {
-        return `The portal server does not trust Zemen AI's certificate (${code || message}). Install the bank's root and intermediate CA certificates on the server, or put them in a PEM file and set ZEMEN_AI_CA_FILE; ZEMEN_AI_TLS_INSECURE=true is the last resort.`;
+        // For a missing CA the certificate fix adds the exact next step.
+        if (CHAIN_CODES.has(code)) return `The portal server does not trust Zemen AI's certificate (${code}).`;
+        return `The portal server does not trust Zemen AI's certificate (${code || message}). Put the CA certificates of Zemen AI's certification path in the backend's certs folder; ZEMEN_AI_TLS_INSECURE=true is the last resort.`;
     }
     return `${code || "Error"}: ${message}`.slice(0, 240);
 };
@@ -277,12 +405,6 @@ const CHAIN_CODES = new Set([
     "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
 ]);
 const CHAIN_RETRY_MS = 10 * 60000;
-
-const cnOf = (dn) => {
-    const text = String(dn || "");
-    const match = /(?:^|\n)CN=([^\n]+)/.exec(text);
-    return match ? match[1] : text.split("\n")[0];
-};
 
 const isSelfSigned = (c) => c.checkIssued(c) && c.verify(c.publicKey);
 
@@ -344,10 +466,17 @@ const peerCertificate = (url) =>
         socket.once("error", reject);
     });
 
-// Walks up from Zemen AI's certificate, downloading each missing intermediate.
+// Zemen AI's certificate, who issued it, and the missing intermediates above it.
 const findIssuers = async (url) => {
+    const leaf = await peerCertificate(url);
+    return { ...(await walkIssuers(leaf)), issuer: cnOf(leaf.issuer) };
+};
+
+// Walks up from a certificate, downloading each missing intermediate. Notes
+// say what happened; the next step is added by completeChain.
+const walkIssuers = async (start) => {
     const found = [];
-    let cert = await peerCertificate(url);
+    let cert = start;
     for (let depth = 0; depth < 4; depth += 1) {
         if (isSelfSigned(cert)) return { found, root: cnOf(cert.subject), note: "" };
         const issuerName = cnOf(cert.issuer);
@@ -357,7 +486,7 @@ const findIssuers = async (url) => {
             return {
                 found,
                 root: "",
-                note: `Zemen AI sends its certificate without the CA certificate that issued it ("${issuerName}"), and the certificate does not say where to download it.`,
+                note: `Zemen AI sends its certificate without the CA certificate that issued it ("${issuerName}") and does not say where to download it.`,
             };
         }
         let issuer = null;
@@ -389,7 +518,7 @@ const findIssuers = async (url) => {
             return {
                 found,
                 root: cnOf(issuer.subject),
-                note: `Zemen AI's certificate is issued directly by the root CA "${cnOf(issuer.subject)}", which this server does not trust: add that root certificate to ZEMEN_AI_CA_FILE.`,
+                note: `Zemen AI's certificate is issued directly by the root CA "${cnOf(issuer.subject)}", which this server does not trust.`,
             };
         }
         if (!issuer.ca) return { found, root: "", note: `${link} is not a CA certificate.` };
@@ -409,9 +538,25 @@ const completeChain = (url, force = false) => {
     if (!force && chainFix && Date.now() - chainFix.atMs < CHAIN_RETRY_MS) {
         return Promise.resolve({ ...chainFix, ok: false });
     }
-    chainFixing = findIssuers(url)
-        .catch((e) => ({ found: [], root: "", note: `The automatic certificate fix failed: ${e.code || e.message}` }))
-        .then(({ found, root, note }) => {
+    const hadStore = !!windowsStore;
+    chainFixing = Promise.all([
+        loadWindowsStore(),
+        findIssuers(url).catch((e) => ({
+            found: [],
+            root: "",
+            issuer: "",
+            note: `Zemen AI's certificate could not be read (${e.code || e.message}).`,
+        })),
+    ])
+        .then(([store, { found, root, issuer, note: seen }]) => {
+            // The Windows store was read just now (old Node): asking again can succeed.
+            const windowsNew = !hadStore && store.pems.length > 0;
+            const inWindows = !!issuer && store.names.has(issuer);
+            const inCertsFolder = !!issuer && localCAs.some((f) => f.names.includes(issuer));
+            let note = seen;
+            if (!found.length && issuer && !inWindows && !inCertsFolder) {
+                note = [seen, windowsLine(store, issuer), caAction(issuer)].filter(Boolean).join(" ");
+            }
             const known = new Set(fetched.map((f) => f.fingerprint));
             const fresh = found.filter((f) => !known.has(f.cert.fingerprint256));
             for (const f of fresh) {
@@ -429,7 +574,19 @@ const completeChain = (url, force = false) => {
                 url: f.url,
                 valid_to: f.cert.validTo,
             }));
-            chainFix = { atMs: Date.now(), at: new Date().toISOString(), ok: fresh.length > 0, added, root, note };
+            chainFix = {
+                atMs: Date.now(),
+                at: new Date().toISOString(),
+                ok: fresh.length > 0 || windowsNew,
+                issuer,
+                in_windows_store: inWindows,
+                in_certs_folder: inCertsFolder,
+                windows_store: { source: store.source, count: store.count, error: store.error || "" },
+                added,
+                root,
+                note,
+            };
+            if (windowsNew) console.warn(`[ai] read ${store.count} certificates from the Windows certificate store`);
             if (fresh.length) {
                 console.warn(
                     `[ai] Zemen AI sends its certificate without its intermediate CA; downloaded ${fresh
@@ -447,6 +604,16 @@ const completeChain = (url, force = false) => {
     return chainFixing;
 };
 
+// Whether this server's Windows certificate store has the CA, in one sentence.
+const windowsLine = (store, name) => {
+    if (!store || store.source === "none") return "";
+    if (store.error) return `This server's Windows certificate store could not be read (${store.error}).`;
+    return `It is not in this server's Windows certificate store either (${store.count} certificates checked); on bank PCs domain policy installs it, which is why browsers trust Zemen AI.`;
+};
+
+const caAction = (name) =>
+    `Fix: export the "${name}" certificate from a browser on a bank PC (Base-64 or DER .cer) and save it in the backend's certs folder; every certificate there is trusted.`;
+
 const publicFix = (fix) => {
     const { atMs, ...rest } = fix;
     return rest;
@@ -457,7 +624,7 @@ const chainNote = (fix, err) => {
     if (!fix) return "";
     if (fix.added.length && CERT_CODES.has(err.code)) {
         const names = fix.added.map((a) => `"${a.name}"`).join(", ");
-        return `The missing intermediate CA certificate ${names} was downloaded automatically, but this server does not trust the root CA${fix.root ? ` "${fix.root}"` : ""} it leads to: add that root certificate to ZEMEN_AI_CA_FILE.`;
+        return `The missing intermediate CA certificate ${names} was downloaded automatically, but this server does not trust the root CA${fix.root ? ` "${fix.root}"` : ""} it leads to. ${caAction(fix.root || "root CA")}`;
     }
     return fix.added.length ? "" : fix.note;
 };
@@ -852,27 +1019,22 @@ const verdictFor = ({ url, steps, http: httpStep, tlsStep, chainStep, ip, port, 
     if (untrusted) {
         const why = tlsStep.authorization_error;
         const works = `Zemen AI itself works (it answered HTTP ${httpStep ? httpStep.status : "?"} when the certificate check was skipped)`;
-        const store =
-            build && !build.windows_certificate_store
-                ? ` Note: Node ${build.node} on this server cannot read the Windows certificate store; with Node 22.15 or newer it would trust every root CA Windows trusts.`
-                : "";
         if (downloaded.length) {
-            const root = chainStep.root ? ` "${chainStep.root}"` : "";
             return {
                 source: "portal-server",
-                summary: `${works}. Its server leaves out the intermediate CA certificate; the portal downloaded ${names} automatically, the way browsers do, but Node on the portal server does not trust the root CA${root} that it leads to (${why}). Fix on the portal server: export that root certificate as Base-64 into a PEM file and set ZEMEN_AI_CA_FILE=<path> in the backend .env.${store}`,
+                summary: `${works}. Its server leaves out the intermediate CA certificate; the portal downloaded ${names} automatically, the way browsers do, but Node on the portal server does not trust the root CA${chainStep.root ? ` "${chainStep.root}"` : ""} that it leads to (${why}). ${caAction(chainStep.root || "root CA")}`,
             };
         }
         if (chainStep && chainStep.note) {
             return {
                 source: "portal-server",
-                summary: `${works}, but the portal server cannot verify its certificate (${why}). ${chainStep.note} Fix: export the CA certificates of ${url.hostname}'s certification path (intermediate and root) as Base-64 into one PEM file and set ZEMEN_AI_CA_FILE=<path> in the backend .env — or ${NGINX_FIX}.${store}`,
+                summary: `${works}, but the portal server cannot verify its certificate (${why}). ${chainStep.note}`,
             };
         }
         const issuer = tlsStep.certificate && tlsStep.certificate.issuer;
         return {
             source: "portal-server",
-            summary: `${works}, but Node on the portal server does not trust its certificate: ${why}${issuer ? `, issued by "${issuer}"` : ""}. Every question fails at that check. Fix on the portal server: put the issuing CA certificates (root + intermediate) in a PEM file and set ZEMEN_AI_CA_FILE=<path> in the backend .env, or as a last resort ZEMEN_AI_TLS_INSECURE=true.${store}`,
+            summary: `${works}, but Node on the portal server does not trust its certificate: ${why}${issuer ? `, issued by "${issuer}"` : ""}. Every question fails at that check. Fix on the portal server: put the CA certificates of Zemen AI's certification path in the backend's certs folder, or as a last resort set ZEMEN_AI_TLS_INSECURE=true.`,
         };
     }
     if (downloaded.length) {
@@ -906,11 +1068,16 @@ router.get("/diagnose", auth, roleCheck(["admin"]), async (req, res) => {
         node: process.version,
         windows_certificate_store: typeof tls.getCACertificates === "function",
     };
+    // Read the Windows store first, so the certificate check below uses it.
+    const store = await loadWindowsStore();
+    trustedContext();
     const config = {
         url: AI_URL,
         address: configuredAddress() || "",
         ca_file: process.env.ZEMEN_AI_CA_FILE || "",
         tls_insecure: insecureMode(),
+        certificate_files: localCAs,
+        windows_store: { source: store.source, count: store.count, error: store.error || "" },
         downloaded_intermediates: fetched.map((f) => ({ name: f.name, url: f.url })),
     };
 
@@ -956,6 +1123,9 @@ router.get("/diagnose", auth, roleCheck(["admin"]), async (req, res) => {
                             result: fix.added.length
                                 ? `downloaded ${fix.added.map((a) => `"${a.name}" from ${a.url}`).join("; ")}`
                                 : fix.note,
+                            issuer: fix.issuer,
+                            in_windows_store: fix.in_windows_store,
+                            in_certs_folder: fix.in_certs_folder,
                             added: fix.added,
                             root: fix.root,
                             note: fix.note,
