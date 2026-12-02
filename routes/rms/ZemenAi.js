@@ -1,4 +1,5 @@
 import { Router } from "express";
+import crypto from "crypto";
 import dns from "dns";
 import fs from "fs";
 import http from "http";
@@ -29,7 +30,11 @@ import roleCheck from "../../middleware/rms/roleCheck.js";
 // so a certificate issued by the bank's own CA — or one whose server leaves
 // out the intermediate, which browsers quietly fill in — fails here while it
 // works in a browser. The relay therefore trusts Node's built-in list plus the
-// Windows store (Node 22.15+), plus ZEMEN_AI_CA_FILE.
+// Windows store (Node 22.15+), plus ZEMEN_AI_CA_FILE. When Zemen AI sends its
+// certificate without the intermediate CA that issued it ("unable to verify
+// the first certificate"), the relay downloads that intermediate from the
+// address written in the certificate, exactly as browsers do — see
+// completeChain below.
 //
 // Who failed: every 502 says where the failure came from —
 //   source "portal-server"  this server could not reach Zemen AI (DNS,
@@ -51,7 +56,7 @@ const MAX_QUERY_CHARS = 2000;
 const MAX_TURNS = 12;
 const MAX_TURN_CHARS = 6000;
 const TIMEOUT_MS = 120000;
-const RELAY = "zbss-ai-relay/3";
+const RELAY = "zbss-ai-relay/4";
 
 // ---------------------------------------------------------------------------
 // Which code is running
@@ -118,6 +123,9 @@ const stripThoughts = (s) => String(s).replace(/<thought>[\s\S]*?<\/thought>/gi,
 
 const insecureMode = () => process.env.ZEMEN_AI_TLS_INSECURE === "true";
 
+// Intermediate CA certificates downloaded by completeChain: { pem, fingerprint, name, url }.
+const fetched = [];
+
 // Node's own list + the Windows store + ZEMEN_AI_CA_FILE.
 const trustedCAs = () => {
     const list = [];
@@ -140,6 +148,7 @@ const trustedCAs = () => {
             console.error(`[ai] ZEMEN_AI_CA_FILE ${file} could not be read:`, e.message);
         }
     }
+    list.push(...fetched.map((f) => f.pem));
     return Array.from(new Set(list));
 };
 
@@ -166,6 +175,13 @@ const httpsAgent = () => {
     if (!insecureMode() && trustedContext()) opts.secureContext = trustedContext();
     agent = new https.Agent(opts);
     return agent;
+};
+
+// Rebuild the certificate list and the agent on next use (a CA was added).
+const resetTls = () => {
+    context = undefined;
+    if (agent) agent.destroy();
+    agent = undefined;
 };
 
 // Connect to a fixed address but keep the name for SNI, Host and the
@@ -234,6 +250,218 @@ const briefBody = (text) =>
         .trim()
         .slice(0, 200);
 
+const timeoutError = (what, seconds) => Object.assign(new Error(`${what} within ${seconds} s`), { code: "ETIMEDOUT" });
+
+// ---------------------------------------------------------------------------
+// The missing intermediate certificate — what browsers fix silently
+// ---------------------------------------------------------------------------
+//
+// "unable to verify the first certificate" (UNABLE_TO_VERIFY_LEAF_SIGNATURE)
+// means Zemen AI's server sent its own certificate but not the intermediate
+// CA certificate that signed it. A correctly configured server sends both
+// (nginx: ssl_certificate pointing at the server certificate followed by the
+// intermediate). Browsers hide the mistake: they download the missing
+// intermediate from the address written inside the certificate (Authority
+// Information Access, "CA Issuers") — which is why Zemen AI opens fine in
+// Edge or Chrome. Node does not, so the relay does it here.
+//
+// Safe by construction: a downloaded certificate is kept only if it really
+// signed the certificate below it, and an intermediate in the CA list is never
+// trusted on its own (Node's allowPartialTrustChain is off) — the chain must
+// still end at a root this server already trusts. A root is never trusted from
+// a download.
+
+const CHAIN_CODES = new Set([
+    "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    "UNABLE_TO_GET_ISSUER_CERT",
+    "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+]);
+const CHAIN_RETRY_MS = 10 * 60000;
+
+const cnOf = (dn) => {
+    const text = String(dn || "");
+    const match = /(?:^|\n)CN=([^\n]+)/.exec(text);
+    return match ? match[1] : text.split("\n")[0];
+};
+
+const isSelfSigned = (c) => c.checkIssued(c) && c.verify(c.publicKey);
+
+const issuerUrls = (cert) =>
+    String(cert.infoAccess || "")
+        .split(/\r?\n/)
+        .filter((line) => /^CA Issuers - URI:/i.test(line))
+        .map((line) => line.replace(/^CA Issuers - URI:/i, "").trim())
+        .filter((link) => /^https?:\/\//i.test(link));
+
+const download = (link, redirects = 2) =>
+    new Promise((resolve, reject) => {
+        const lib = /^https:/i.test(link) ? https : http;
+        const req = lib.get(
+            link,
+            { timeout: 8000, headers: { "User-Agent": "ZemenSelfService/1.0 (certificate fetch)" } },
+            (res) => {
+                if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirects > 0) {
+                    res.resume();
+                    resolve(download(new URL(res.headers.location, link).toString(), redirects - 1));
+                    return;
+                }
+                if (res.statusCode !== 200) {
+                    res.resume();
+                    reject(new Error(`HTTP ${res.statusCode}`));
+                    return;
+                }
+                const parts = [];
+                let size = 0;
+                res.on("data", (chunk) => {
+                    size += chunk.length;
+                    if (size > 65536) req.destroy(new Error("too large to be a certificate"));
+                    else parts.push(chunk);
+                });
+                res.on("end", () => resolve(Buffer.concat(parts)));
+                res.on("error", reject);
+            }
+        );
+        req.on("timeout", () => req.destroy(timeoutError("no answer", 8)));
+        req.on("error", reject);
+    });
+
+// The certificate Zemen AI presents, without judging it.
+const peerCertificate = (url) =>
+    new Promise((resolve, reject) => {
+        const opts = {
+            host: configuredAddress() || url.hostname,
+            port: Number(url.port) || 443,
+            rejectUnauthorized: false,
+        };
+        if (!net.isIP(url.hostname)) opts.servername = url.hostname;
+        const socket = tls.connect(opts, () => {
+            const cert = socket.getPeerX509Certificate();
+            socket.end();
+            if (cert) resolve(cert);
+            else reject(new Error("Zemen AI sent no certificate"));
+        });
+        socket.setTimeout(10000, () => socket.destroy(timeoutError("no TLS handshake", 10)));
+        socket.once("error", reject);
+    });
+
+// Walks up from Zemen AI's certificate, downloading each missing intermediate.
+const findIssuers = async (url) => {
+    const found = [];
+    let cert = await peerCertificate(url);
+    for (let depth = 0; depth < 4; depth += 1) {
+        if (isSelfSigned(cert)) return { found, root: cnOf(cert.subject), note: "" };
+        const issuerName = cnOf(cert.issuer);
+        const links = issuerUrls(cert);
+        if (!links.length) {
+            if (found.length) return { found, root: issuerName, note: "" };
+            return {
+                found,
+                root: "",
+                note: `Zemen AI sends its certificate without the CA certificate that issued it ("${issuerName}"), and the certificate does not say where to download it.`,
+            };
+        }
+        let issuer = null;
+        let link = "";
+        let why = "";
+        for (const candidate of links) {
+            try {
+                const c = new crypto.X509Certificate(await download(candidate));
+                if (!cert.checkIssued(c) || !cert.verify(c.publicKey)) {
+                    throw new Error("the file there is not the certificate that signed it");
+                }
+                issuer = c;
+                link = candidate;
+                break;
+            } catch (e) {
+                why = `${candidate}: ${e.message}`;
+            }
+        }
+        if (!issuer) {
+            if (found.length) return { found, root: issuerName, note: "" };
+            return {
+                found,
+                root: "",
+                note: `Zemen AI sends its certificate without the CA certificate that issued it ("${issuerName}"), and downloading it failed (${why}).`,
+            };
+        }
+        if (isSelfSigned(issuer)) {
+            if (found.length) return { found, root: cnOf(issuer.subject), note: "" };
+            return {
+                found,
+                root: cnOf(issuer.subject),
+                note: `Zemen AI's certificate is issued directly by the root CA "${cnOf(issuer.subject)}", which this server does not trust: add that root certificate to ZEMEN_AI_CA_FILE.`,
+            };
+        }
+        if (!issuer.ca) return { found, root: "", note: `${link} is not a CA certificate.` };
+        found.push({ cert: issuer, url: link });
+        cert = issuer;
+    }
+    return { found, root: "", note: "Zemen AI's certificate chain is longer than expected." };
+};
+
+// One download at a time; a failed attempt is not repeated for 10 minutes
+// (force = the admin connection check). `ok` = something new was added, so
+// asking again can succeed.
+let chainFix = null;
+let chainFixing = null;
+const completeChain = (url, force = false) => {
+    if (chainFixing) return chainFixing;
+    if (!force && chainFix && Date.now() - chainFix.atMs < CHAIN_RETRY_MS) {
+        return Promise.resolve({ ...chainFix, ok: false });
+    }
+    chainFixing = findIssuers(url)
+        .catch((e) => ({ found: [], root: "", note: `The automatic certificate fix failed: ${e.code || e.message}` }))
+        .then(({ found, root, note }) => {
+            const known = new Set(fetched.map((f) => f.fingerprint));
+            const fresh = found.filter((f) => !known.has(f.cert.fingerprint256));
+            for (const f of fresh) {
+                fetched.push({
+                    pem: f.cert.toString(),
+                    fingerprint: f.cert.fingerprint256,
+                    name: cnOf(f.cert.subject),
+                    url: f.url,
+                });
+            }
+            if (fresh.length) resetTls();
+            const added = found.map((f) => ({
+                name: cnOf(f.cert.subject),
+                issued_by: cnOf(f.cert.issuer),
+                url: f.url,
+                valid_to: f.cert.validTo,
+            }));
+            chainFix = { atMs: Date.now(), at: new Date().toISOString(), ok: fresh.length > 0, added, root, note };
+            if (fresh.length) {
+                console.warn(
+                    `[ai] Zemen AI sends its certificate without its intermediate CA; downloaded ${fresh
+                        .map((f) => `"${cnOf(f.cert.subject)}" from ${f.url}`)
+                        .join(", ")}`
+                );
+            } else if (note) {
+                console.error(`[ai] could not complete Zemen AI's certificate chain: ${note}`);
+            }
+            return chainFix;
+        })
+        .finally(() => {
+            chainFixing = null;
+        });
+    return chainFixing;
+};
+
+const publicFix = (fix) => {
+    const { atMs, ...rest } = fix;
+    return rest;
+};
+
+// What the certificate fix adds to an error message.
+const chainNote = (fix, err) => {
+    if (!fix) return "";
+    if (fix.added.length && CERT_CODES.has(err.code)) {
+        const names = fix.added.map((a) => `"${a.name}"`).join(", ");
+        return `The missing intermediate CA certificate ${names} was downloaded automatically, but this server does not trust the root CA${fix.root ? ` "${fix.root}"` : ""} it leads to: add that root certificate to ZEMEN_AI_CA_FILE.`;
+    }
+    return fix.added.length ? "" : fix.note;
+};
+
 const unavailable = (res, detail, source, upstream) =>
     res.status(502).json({
         error: true,
@@ -293,16 +521,20 @@ router.post("/chat", auth, roleCheck(["user", "admin"]), (req, res) => {
     const payload = JSON.stringify({ query, history });
     const secure = url.protocol !== "http:";
     const lib = secure ? https : http;
-    const options = sendOptions(payload, { timeout: TIMEOUT_MS });
-    if (secure) options.agent = httpsAgent();
     const address = configuredAddress();
-    if (address) options.lookup = fixedLookup(address);
 
-    // Set once the connection (and TLS handshake) is up: a timeout after that
-    // is Zemen AI not answering, not the network.
-    let connected = false;
+    let current = null; // the request to Zemen AI in flight
+    let clientGone = false;
 
-    const upstream = lib.request(url, options, (up) => {
+    // The employee closed the panel or pressed Stop: stop asking Zemen AI too.
+    res.on("close", () => {
+        if (res.writableEnded) return;
+        clientGone = true;
+        if (current) current.destroy(new Error("client closed"));
+    });
+
+    // Zemen AI answered: stream a 200 through, pass any other answer back.
+    const relay = (up) => {
         if (up.statusCode !== 200) {
             let text = "";
             up.setEncoding("utf8");
@@ -321,14 +553,15 @@ router.post("/chat", auth, roleCheck(["user", "admin"]), (req, res) => {
                 remember({ source: "zemen-ai", stage: "http", ...raw, body: said });
                 if (res.headersSent) return;
                 if (up.statusCode === 429) {
-                    return res.status(429).json({
+                    res.status(429).json({
                         error: true,
                         message: "Zemen AI is busy right now. Please wait a minute and try again.",
                         source: "zemen-ai",
                         upstream: raw,
                     });
+                    return;
                 }
-                return unavailable(res, `Zemen AI answered HTTP ${up.statusCode}${said ? `: ${said}` : ""}`, "zemen-ai", raw);
+                unavailable(res, `Zemen AI answered HTTP ${up.statusCode}${said ? `: ${said}` : ""}`, "zemen-ai", raw);
             });
             return;
         }
@@ -343,37 +576,66 @@ router.post("/chat", auth, roleCheck(["user", "admin"]), (req, res) => {
         up.on("data", (chunk) => res.write(chunk));
         up.on("end", () => res.end());
         up.on("error", () => res.end());
-    });
+    };
 
-    upstream.on("socket", (socket) => {
-        socket.once(secure ? "secureConnect" : "connect", () => {
-            connected = true;
-        });
-    });
-    upstream.on("timeout", () => upstream.destroy(new Error("timed out")));
-    upstream.on("error", (err) => {
-        if (err.message === "client closed") return;
+    // Zemen AI could not be asked. `connected`: the connection (and TLS
+    // handshake) was up, so a timeout is Zemen AI not answering, not the
+    // network. `fix`: what the certificate fix found, if it ran.
+    const fail = (err, connected, fix) => {
         const silent = connected && err.message === "timed out";
+        const note = silent ? "" : chainNote(fix, err);
         const detail = silent
             ? `Zemen AI accepted the connection but sent no answer within ${TIMEOUT_MS / 1000} s.`
-            : explain(err, url);
+            : `${explain(err, url)}${note ? ` ${note}` : ""}`;
         const source = silent ? "zemen-ai" : "portal-server";
         const raw = { stage: silent ? "response" : stageOf(err), code: err.code || "", message: err.message };
+        if (fix) raw.chain_fix = publicFix(fix);
         console.error(`[ai] Zemen AI request failed (${err.code || "no code"}): ${err.message} — ${detail}`);
         remember({ source, ...raw, detail });
-        if (!res.headersSent) return unavailable(res, detail, source, raw);
+        if (!res.headersSent) {
+            unavailable(res, detail, source, raw);
+            return;
+        }
         if (!res.writableEnded) {
             res.write(`event: error\ndata: ${JSON.stringify({ message: "The answer was interrupted." })}\n\n`);
             res.end();
         }
-    });
+    };
 
-    // The employee closed the panel or pressed Stop: stop asking Zemen AI too.
-    res.on("close", () => {
-        if (!res.writableEnded) upstream.destroy(new Error("client closed"));
-    });
+    // attempt 1 = asked again after downloading a missing intermediate
+    // certificate (fix = what was downloaded).
+    const forward = (attempt, fix) => {
+        const options = sendOptions(payload, { timeout: TIMEOUT_MS });
+        if (secure) options.agent = httpsAgent();
+        if (address) options.lookup = fixedLookup(address);
+        let connected = false;
 
-    upstream.end(payload);
+        const upstream = lib.request(url, options, relay);
+        current = upstream;
+        upstream.on("socket", (socket) => {
+            socket.once(secure ? "secureConnect" : "connect", () => {
+                connected = true;
+            });
+        });
+        upstream.on("timeout", () => upstream.destroy(new Error("timed out")));
+        upstream.on("error", (err) => {
+            if (err.message === "client closed") return;
+            if (attempt === 0 && secure && !insecureMode() && CHAIN_CODES.has(err.code)) {
+                // Zemen AI left out its intermediate CA certificate: download
+                // it the way a browser does, then ask once more.
+                completeChain(url).then((found) => {
+                    if (clientGone || res.headersSent) return;
+                    if (found.ok) forward(1, found);
+                    else fail(err, connected, found);
+                });
+                return;
+            }
+            fail(err, connected, fix);
+        });
+        upstream.end(payload);
+    };
+
+    forward(0, null);
 });
 
 // ---------------------------------------------------------------------------
@@ -393,8 +655,6 @@ const timed = async (step, fn) => {
         return { step, ok: false, ms: Date.now() - started, error: errorOf(e) };
     }
 };
-
-const timeoutError = (what, seconds) => Object.assign(new Error(`${what} within ${seconds} s`), { code: "ETIMEDOUT" });
 
 const checkDns = async (host) => {
     const address = configuredAddress();
@@ -550,8 +810,11 @@ const checkHttp = (url, skipCertificateCheck) =>
         request.end(payload);
     });
 
-const verdictFor = ({ url, steps, http: httpStep, tlsStep, ip, port }) => {
-    const failed = steps.find((s) => s.ok === false && s.step !== "tls" && s.step !== "http");
+const NGINX_FIX =
+    "the Zemen AI team should make nginx send the full chain (ssl_certificate = the server certificate followed by the intermediate CA certificate), so every client works without this";
+
+const verdictFor = ({ url, steps, http: httpStep, tlsStep, chainStep, ip, port, build }) => {
+    const failed = steps.find((s) => s.ok === false && (s.step === "dns" || s.step === "tcp"));
     if (failed && failed.step === "dns") {
         return {
             source: "portal-server",
@@ -584,12 +847,44 @@ const verdictFor = ({ url, steps, http: httpStep, tlsStep, ip, port }) => {
             summary: `Zemen AI itself refused the question: it answered HTTP ${httpStep.status}${httpStep.body ? ` — "${briefBody(httpStep.body)}"` : ""}. The portal server reached it fine; this answer comes from the Zemen AI server.${untrusted ? " (Separately, this server does not trust its certificate either.)" : ""}`,
         };
     }
+    const downloaded = chainStep && chainStep.added && chainStep.added.length ? chainStep.added : [];
+    const names = downloaded.map((a) => `"${a.name}" (from ${a.url})`).join(", ");
     if (untrusted) {
         const why = tlsStep.authorization_error;
+        const works = `Zemen AI itself works (it answered HTTP ${httpStep ? httpStep.status : "?"} when the certificate check was skipped)`;
+        const store =
+            build && !build.windows_certificate_store
+                ? ` Note: Node ${build.node} on this server cannot read the Windows certificate store; with Node 22.15 or newer it would trust every root CA Windows trusts.`
+                : "";
+        if (downloaded.length) {
+            const root = chainStep.root ? ` "${chainStep.root}"` : "";
+            return {
+                source: "portal-server",
+                summary: `${works}. Its server leaves out the intermediate CA certificate; the portal downloaded ${names} automatically, the way browsers do, but Node on the portal server does not trust the root CA${root} that it leads to (${why}). Fix on the portal server: export that root certificate as Base-64 into a PEM file and set ZEMEN_AI_CA_FILE=<path> in the backend .env.${store}`,
+            };
+        }
+        if (chainStep && chainStep.note) {
+            return {
+                source: "portal-server",
+                summary: `${works}, but the portal server cannot verify its certificate (${why}). ${chainStep.note} Fix: export the CA certificates of ${url.hostname}'s certification path (intermediate and root) as Base-64 into one PEM file and set ZEMEN_AI_CA_FILE=<path> in the backend .env — or ${NGINX_FIX}.${store}`,
+            };
+        }
         const issuer = tlsStep.certificate && tlsStep.certificate.issuer;
         return {
             source: "portal-server",
-            summary: `Zemen AI works (it answered HTTP ${httpStep ? httpStep.status : "?"} when the certificate check was skipped), but Node on the portal server does not trust its certificate: ${why}${issuer ? `, issued by "${issuer}"` : ""}. Every question fails at that check. Fix on the portal server: put the issuing CA certificates (root + intermediate) in a PEM file and set ZEMEN_AI_CA_FILE=<path> in the backend .env, or as a last resort ZEMEN_AI_TLS_INSECURE=true.`,
+            summary: `${works}, but Node on the portal server does not trust its certificate: ${why}${issuer ? `, issued by "${issuer}"` : ""}. Every question fails at that check. Fix on the portal server: put the issuing CA certificates (root + intermediate) in a PEM file and set ZEMEN_AI_CA_FILE=<path> in the backend .env, or as a last resort ZEMEN_AI_TLS_INSECURE=true.${store}`,
+        };
+    }
+    if (downloaded.length) {
+        return {
+            source: "none",
+            summary: `Working. Zemen AI's server sends its certificate without the intermediate CA certificate that issued it; the portal downloaded ${names} automatically, the way browsers do, and now trusts the full chain. For a lasting fix ${NGINX_FIX}.`,
+        };
+    }
+    if (fetched.length) {
+        return {
+            source: "none",
+            summary: `Working. The intermediate CA certificate ${fetched.map((f) => `"${f.name}"`).join(", ")} that Zemen AI's server leaves out was downloaded automatically, the way browsers do. For a lasting fix ${NGINX_FIX}.`,
         };
     }
     return {
@@ -616,6 +911,7 @@ router.get("/diagnose", auth, roleCheck(["admin"]), async (req, res) => {
         address: configuredAddress() || "",
         ca_file: process.env.ZEMEN_AI_CA_FILE || "",
         tls_insecure: insecureMode(),
+        downloaded_intermediates: fetched.map((f) => ({ name: f.name, url: f.url })),
     };
 
     let url;
@@ -640,6 +936,7 @@ router.get("/diagnose", auth, roleCheck(["admin"]), async (req, res) => {
     const dnsStep = await timed("dns", () => checkDns(url.hostname));
     steps.push(dnsStep);
     let tlsStep = null;
+    let chainStep = null;
     let httpStep = null;
     let tcpStep = null;
     if (dnsStep.ok) {
@@ -649,6 +946,27 @@ router.get("/diagnose", auth, roleCheck(["admin"]), async (req, res) => {
             if (secure) {
                 tlsStep = await timed("tls", () => checkTls(url.hostname, tcpStep.ip, port));
                 steps.push(tlsStep);
+                // The intermediate is missing: download it as the relay would
+                // (always a fresh attempt here), then check again.
+                if (tlsStep.trusted === false && !insecureMode() && CHAIN_CODES.has(tlsStep.authorization_error)) {
+                    chainStep = await timed("chain", async () => {
+                        const fix = await completeChain(url, true);
+                        return {
+                            ok: fix.added.length > 0,
+                            result: fix.added.length
+                                ? `downloaded ${fix.added.map((a) => `"${a.name}" from ${a.url}`).join("; ")}`
+                                : fix.note,
+                            added: fix.added,
+                            root: fix.root,
+                            note: fix.note,
+                        };
+                    });
+                    steps.push(chainStep);
+                    if (chainStep.ok) {
+                        tlsStep = await timed("tls_again", () => checkTls(url.hostname, tcpStep.ip, port));
+                        steps.push(tlsStep);
+                    }
+                }
             }
             if (!tlsStep || !tlsStep.error) {
                 const skip = secure && !insecureMode() && tlsStep && tlsStep.trusted === false;
@@ -659,7 +977,7 @@ router.get("/diagnose", auth, roleCheck(["admin"]), async (req, res) => {
     }
 
     const ip = (tcpStep && tcpStep.ip) || (dnsStep.ips || []).join(", ") || url.hostname;
-    const verdict = verdictFor({ url, steps, http: httpStep, tlsStep, ip, port });
+    const verdict = verdictFor({ url, steps, http: httpStep, tlsStep, chainStep, ip, port, build });
     if (build.restart_needed) {
         verdict.restart = `The site folder has commit ${onDisk.commit} but this process is still running ${RUNNING.commit}. Restart the IIS site (or recycle its application pool) so the new code runs.`;
     }
