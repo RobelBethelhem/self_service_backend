@@ -309,3 +309,89 @@ export const loadEmployeePhoto = async (pool, login) => {
     const mime = photoMime(buffer);
     return mime ? { buffer, mime } : null;
 };
+
+// Who the employee is, per HRIS: name, employee number and where they work
+// now — the few fields a request form prints, without the whole profile.
+// Same current-posting and org back-fill rules as section 0 of PROFILE_SQL.
+//
+// The login is tried first. If HRIS has no such login, the employee number
+// the portal holds (@EmployeeId, may be empty) is tried, so a login that was
+// renamed in AD but not in HRIS still resolves.
+export const IDENTITY_SQL = `
+SET NOCOUNT ON;
+
+DECLARE @UserId int, @CurrentPostingId int;
+
+SELECT TOP (1) @UserId = up.UserId
+FROM dbo.UserProfile up
+LEFT JOIN dbo.EmployeeDetail d ON d.UserId = up.UserId
+WHERE up.UserName = @Login
+ORDER BY CASE WHEN d.UserId IS NULL THEN 1 ELSE 0 END, up.UserId DESC;
+
+IF @UserId IS NULL AND NULLIF(@EmployeeId, '') IS NOT NULL
+    SELECT TOP (1) @UserId = UserId FROM dbo.EmployeeDetail WHERE EmployeeId = @EmployeeId;
+
+IF @UserId IS NULL
+BEGIN
+    SELECT HrisUserId = CAST(NULL AS int) WHERE 1 = 0;
+    RETURN;
+END;
+
+SELECT TOP (1) @CurrentPostingId = Id
+FROM dbo.EmployeeExperience
+WHERE UserId = @UserId AND ExperienceType = 1
+ORDER BY CASE WHEN [To] IS NULL THEN 0 ELSE 1 END, [From] DESC, Id DESC;
+
+SELECT  HrisUserId      = d.UserId,
+        EmployeeId      = d.EmployeeId,
+        FirstName       = d.Name,
+        FatherName      = d.FName,
+        GrandfatherName = d.GFName,
+        Position        = RTRIM(p.Postion),
+        Department      = dp.Name,
+        Division        = dv.Name,
+        Section         = sc.Name,
+        TerminationDate = CONVERT(char(10), d.TerminationDate, 23)
+FROM dbo.EmployeeDetail d
+LEFT JOIN dbo.EmployeeExperience cr     ON cr.Id = @CurrentPostingId
+LEFT JOIN dbo.luPosition p              ON p.Id = cr.Position
+CROSS APPLY (SELECT SectionId    = COALESCE(cr.Section,  p.Section)) s0
+LEFT JOIN dbo.luSection sc              ON sc.Id = s0.SectionId
+CROSS APPLY (SELECT DivisionId   = COALESCE(cr.Division, p.Division, sc.Division)) d0
+LEFT JOIN dbo.luDivision dv             ON dv.Id = d0.DivisionId
+CROSS APPLY (SELECT DepartmentId = COALESCE(cr.Department, p.Department, dv.Department, sc.Department)) dp0
+LEFT JOIN dbo.luDepartment dp           ON dp.Id = dp0.DepartmentId
+WHERE d.UserId = @UserId;
+`;
+
+// -> { employee_id, name, first_name, father_name, grandfather_name, position,
+//      department, division, section, terminated } or null when HRIS has no
+// record. Throws when HRIS cannot be reached; the caller decides what that means.
+//
+// department falls back to the division for the few postings that carry no
+// department (14 active staff when this was written).
+export const loadEmployeeIdentity = async (pool, login, employeeId) => {
+    const result = await pool
+        .request()
+        .input("Login", String(login || "").slice(0, 250))
+        .input("EmployeeId", String(employeeId || "").trim().slice(0, 250))
+        .query(IDENTITY_SQL);
+    const sets = result.recordsets || [];
+    const last = sets[sets.length - 1];
+    const row = last && last[0];
+    if (!row || row.HrisUserId == null) return null;
+    const r = tidyRow(row);
+    const parts = [r.FirstName, r.FatherName, r.GrandfatherName].filter(Boolean);
+    return {
+        employee_id: r.EmployeeId || "",
+        name: parts.join(" "),
+        first_name: r.FirstName || "",
+        father_name: r.FatherName || "",
+        grandfather_name: r.GrandfatherName || "",
+        position: r.Position || "",
+        department: r.Department || r.Division || "",
+        division: r.Division || "",
+        section: r.Section || "",
+        terminated: !!r.TerminationDate,
+    };
+};

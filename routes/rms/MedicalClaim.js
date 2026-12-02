@@ -15,6 +15,8 @@ import MedicalClaimFile from "../../models/rms/MedicalClaimFile.js";
 import MedicalClaimSettings from "../../models/rms/MedicalClaimSettings.js";
 import MedicalClaimCounter from "../../models/rms/MedicalClaimCounter.js";
 import PushNotificationService from "../../utils/rms/pushNotificationService.js";
+import { getReportPool } from "../../utils/rms/hrisReportPool.js";
+import { loadEmployeeIdentity } from "../../utils/rms/employeeProfile.js";
 
 // Medical reimbursement (cash-back) claims — see models/rms/MedicalClaim.js
 // for the flow. Who may act:
@@ -98,10 +100,11 @@ const KIND_LABEL = {
 const listText = (items) =>
     items.length <= 1 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
 
+// The portal account: login, id and a display name for timeline entries.
+// The employee's name, number and department on a claim come from HRIS
+// (hrisIdentity below), never from here.
 const whoAmI = async (req) => {
-    const u = await User.findById(req.user._id)
-        .select("user first_name last_name employee_id department")
-        .lean();
+    const u = await User.findById(req.user._id).select("user first_name last_name employee_id").lean();
     const login = u ? normalizeLogin(u.user) : "";
     if (!login) return null;
     return {
@@ -109,9 +112,34 @@ const whoAmI = async (req) => {
         login,
         name: fullName(u) || login,
         employee_id: u.employee_id || "",
-        department: u.department || "",
     };
 };
+
+// Name, employee number and department as HRIS has them today — the source
+// of truth for employee data, as in the letter requests.
+// -> { who } or { status, message } when HRIS has no record or is unreachable.
+const hrisIdentity = async (login, employeeId) => {
+    let who;
+    try {
+        who = await loadEmployeeIdentity(await getReportPool(), login, employeeId);
+    } catch (e) {
+        console.error("[medical-claim] HRIS lookup failed:", e.message);
+        return {
+            status: 503,
+            message: "HRIS could not be reached to confirm your details. Please try again in a moment.",
+        };
+    }
+    if (!who || !who.name) {
+        return { status: 404, message: "Your record was not found in HRIS. Please contact the HR team." };
+    }
+    return { who };
+};
+
+const identityFields = (who) => ({
+    employee_name: who.name,
+    employee_id: who.employee_id,
+    department: who.department,
+});
 
 const getSettings = async () => {
     const s = await MedicalClaimSettings.findOne({ key: "default" }).lean();
@@ -312,6 +340,10 @@ router.post("/", auth, roleCheck(["user", "admin"]), withUploads, async (req, re
         const missing = missingMessage(fields.services, read.files.map((f) => f.kind));
         if (missing) return res.status(400).json({ error: true, message: missing });
 
+        const hris = await hrisIdentity(me.login, me.employee_id);
+        if (!hris.who) return res.status(hris.status).json({ error: true, message: hris.message });
+        const { who } = hris;
+
         const claimId = new mongoose.Types.ObjectId();
         const attachments = await storeFiles(claimId, read.files, me.login);
         let claim;
@@ -322,13 +354,11 @@ router.post("/", auth, roleCheck(["user", "admin"]), withUploads, async (req, re
                 reference_number: await MedicalClaimCounter.getNextReference(),
                 domain_user: me.login,
                 user_id: me.id,
-                employee_name: me.name,
-                employee_id: me.employee_id,
-                department: me.department,
+                ...identityFields(who),
                 ...fields,
                 attachments,
                 status: "pending_hr",
-                history: [{ at: now, by: me.login, by_name: me.name, role: "employee", action: "submitted" }],
+                history: [{ at: now, by: me.login, by_name: who.name, role: "employee", action: "submitted" }],
                 submitted_at: now,
                 updated_at: now,
             });
@@ -340,13 +370,37 @@ router.post("/", auth, roleCheck(["user", "admin"]), withUploads, async (req, re
         notifyHr(
             payload(
                 "New medical reimbursement claim",
-                `${me.name} claims ETB ${money(fields.amount_claimed)} (${claim.reference_number}).`,
+                `${who.name} claims ETB ${money(fields.amount_claimed)} (${claim.reference_number}).`,
                 INBOX_URL
             )
         );
         return res.status(201).json({ error: false, message: "Your claim has been sent to HR.", data: claim.toObject() });
     } catch (error) {
         return fail(res, "POST /", error);
+    }
+});
+
+// The caller's name, employee number and department from HRIS — shown on the
+// claim form, and exactly what a claim submitted now would carry.
+router.get("/me", auth, roleCheck(["user", "admin"]), async (req, res) => {
+    try {
+        const me = await whoAmI(req);
+        if (!me) return res.status(404).json({ error: true, message: "Your portal account has no domain user." });
+        const hris = await hrisIdentity(me.login, me.employee_id);
+        if (!hris.who) return res.status(hris.status).json({ error: true, message: hris.message });
+        const { who } = hris;
+        return res.json({
+            error: false,
+            data: {
+                name: who.name,
+                employee_id: who.employee_id,
+                department: who.department,
+                position: who.position,
+                source: "HRIS",
+            },
+        });
+    } catch (error) {
+        return fail(res, "GET /me", error);
     }
 });
 
@@ -605,17 +659,27 @@ router.put("/:id", auth, roleCheck(["user", "admin"]), withUploads, async (req, 
         const missing = missingMessage(fields.services, [...kept.map((a) => a.kind), ...read.files.map((f) => f.kind)]);
         if (missing) return res.status(400).json({ error: true, message: missing });
 
+        const hris = await hrisIdentity(me.login, me.employee_id || claim.employee_id);
+        if (!hris.who) return res.status(hris.status).json({ error: true, message: hris.message });
+        const { who } = hris;
+
         const added = await storeFiles(claim._id, read.files, me.login);
         const now = new Date();
         const updated = await MedicalClaim.findOneAndUpdate(
             { _id: claim._id, domain_user: me.login, status: claim.status },
             {
-                $set: { ...fields, attachments: [...kept, ...added], status: "pending_hr", updated_at: now },
+                $set: {
+                    ...fields,
+                    ...identityFields(who),
+                    attachments: [...kept, ...added],
+                    status: "pending_hr",
+                    updated_at: now,
+                },
                 $push: {
                     history: {
                         at: now,
                         by: me.login,
-                        by_name: me.name,
+                        by_name: who.name,
                         role: "employee",
                         action: "resubmitted",
                         note: str(req.body.note, 500),
@@ -634,7 +698,7 @@ router.put("/:id", auth, roleCheck(["user", "admin"]), withUploads, async (req, 
         notifyHr(
             payload(
                 "Medical claim sent again",
-                `${me.name} amended ${updated.reference_number} and sent it again.`,
+                `${who.name} amended ${updated.reference_number} and sent it again.`,
                 INBOX_URL
             )
         );
@@ -727,7 +791,12 @@ router.post("/:id/hr-decision", auth, roleCheck(["admin"]), async (req, res) => 
                     message: "Choose the department director in Medical Reimbursement settings before approving claims.",
                 });
             }
-            const updated = await transition(claim._id, "pending_hr", { status: "pending_director" }, entry);
+            // Re-read the employee from HRIS on approval, as the letters do, so
+            // the director and Finance see today's record. HRIS being down does
+            // not hold the approval up: the details from submission stay.
+            const hris = await hrisIdentity(claim.domain_user, claim.employee_id);
+            const fresh = hris.who ? identityFields(hris.who) : {};
+            const updated = await transition(claim._id, "pending_hr", { status: "pending_director", ...fresh }, entry);
             if (!updated) return res.status(409).json({ error: true, message: "This claim was just handled by someone else." });
             notifyUserId(
                 claim.user_id,
@@ -737,7 +806,7 @@ router.post("/:id/hr-decision", auth, roleCheck(["admin"]), async (req, res) => 
                 [settings.director_user],
                 payload(
                     "Medical claim awaiting your approval",
-                    `${claim.employee_name}: ETB ${money(claim.amount_reimbursable)} (${claim.reference_number}).`,
+                    `${updated.employee_name}: ETB ${money(claim.amount_reimbursable)} (${claim.reference_number}).`,
                     INBOX_URL
                 )
             );
