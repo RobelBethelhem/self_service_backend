@@ -1,9 +1,12 @@
 import { Router } from "express";
+import dns from "dns";
 import fs from "fs";
 import http from "http";
 import https from "https";
 import net from "net";
+import path from "path";
 import tls from "tls";
+import { fileURLToPath } from "url";
 import auth from "../../middleware/rms/auth.js";
 import roleCheck from "../../middleware/rms/roleCheck.js";
 
@@ -28,9 +31,14 @@ import roleCheck from "../../middleware/rms/roleCheck.js";
 // works in a browser. The relay therefore trusts Node's built-in list plus the
 // Windows store (Node 22.15+), plus ZEMEN_AI_CA_FILE.
 //
-// When Zemen AI cannot be reached, the 502 carries `detail` saying why
-// (DNS, firewall, certificate, or Zemen AI's own answer); the chat shows it to
-// admins and it is written to the iisnode log.
+// Who failed: every 502 says where the failure came from —
+//   source "portal-server"  this server could not reach Zemen AI (DNS,
+//                           connection, certificate); Zemen AI never answered
+//   source "zemen-ai"       Zemen AI answered with an error; its HTTP status
+//                           and body are passed back verbatim (first 1000 chars)
+// GET /diagnose (admins) runs DNS -> TCP -> TLS -> one real question step by
+// step, shows which commit is running, and lists the last failures — no log
+// files needed.
 //
 // For the answer to appear word by word under IIS, web.config's <iisnode>
 // element needs flushResponse="true"; without it the whole answer still
@@ -43,6 +51,41 @@ const MAX_QUERY_CHARS = 2000;
 const MAX_TURNS = 12;
 const MAX_TURN_CHARS = 6000;
 const TIMEOUT_MS = 120000;
+const RELAY = "zbss-ai-relay/3";
+
+// ---------------------------------------------------------------------------
+// Which code is running
+// ---------------------------------------------------------------------------
+
+const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const STARTED_AT = new Date().toISOString();
+
+// The commit checked out in the site folder, read from .git without running git.
+const readCommit = () => {
+    try {
+        const gitDir = path.join(APP_ROOT, ".git");
+        const head = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8").trim();
+        if (!head.startsWith("ref: ")) return { branch: "(detached)", commit: head.slice(0, 7) };
+        const ref = head.slice(5);
+        const branch = ref.replace(/^refs\/heads\//, "");
+        const loose = path.join(gitDir, ref);
+        if (fs.existsSync(loose)) return { branch, commit: fs.readFileSync(loose, "utf8").trim().slice(0, 7) };
+        const packed = fs
+            .readFileSync(path.join(gitDir, "packed-refs"), "utf8")
+            .split(/\r?\n/)
+            .find((line) => line.endsWith(` ${ref}`));
+        return { branch, commit: packed ? packed.slice(0, 7) : "unknown" };
+    } catch (e) {
+        return { branch: "unknown", commit: "unknown" };
+    }
+};
+
+// Read once at start-up: the commit this process is actually running.
+const RUNNING = readCommit();
+
+// ---------------------------------------------------------------------------
+// Rate limit and the last failures
+// ---------------------------------------------------------------------------
 
 // Zemen AI allows 120 requests a minute per caller, and every employee reaches
 // it through this one server — so each employee gets a fair share.
@@ -58,6 +101,13 @@ const allow = (key) => {
     return ok;
 };
 
+// The last failed questions, newest first, for GET /diagnose (in memory only).
+const failures = [];
+const remember = (entry) => {
+    failures.unshift({ at: new Date().toISOString(), ...entry });
+    failures.length = Math.min(failures.length, 25);
+};
+
 // Earlier assistant turns can carry the model's private <thought> notes; they
 // were never part of the conversation the employee saw, so they are not sent back.
 const stripThoughts = (s) => String(s).replace(/<thought>[\s\S]*?<\/thought>/gi, "").trim();
@@ -65,6 +115,8 @@ const stripThoughts = (s) => String(s).replace(/<thought>[\s\S]*?<\/thought>/gi,
 // ---------------------------------------------------------------------------
 // Connection
 // ---------------------------------------------------------------------------
+
+const insecureMode = () => process.env.ZEMEN_AI_TLS_INSECURE === "true";
 
 // Node's own list + the Windows store + ZEMEN_AI_CA_FILE.
 const trustedCAs = () => {
@@ -91,21 +143,27 @@ const trustedCAs = () => {
     return Array.from(new Set(list));
 };
 
-// Built on first use, so the few hundred certificates are parsed once rather
-// than on every question. No keep-alive: a stream can last minutes, and a
-// socket nginx closed while idle would fail the next question.
+// Built once, so the few hundred certificates are parsed once rather than on
+// every question. null = Node's defaults (the list could not be built).
+let context;
+const trustedContext = () => {
+    if (context !== undefined) return context;
+    try {
+        context = tls.createSecureContext({ ca: trustedCAs() });
+    } catch (e) {
+        console.error("[ai] could not build the certificate list; using Node's defaults:", e.message);
+        context = null;
+    }
+    return context;
+};
+
+// No keep-alive: a stream can last minutes, and a socket nginx closed while
+// idle would fail the next question.
 let agent;
 const httpsAgent = () => {
     if (agent) return agent;
-    const insecure = process.env.ZEMEN_AI_TLS_INSECURE === "true";
-    const opts = { keepAlive: false, rejectUnauthorized: !insecure };
-    if (!insecure) {
-        try {
-            opts.secureContext = tls.createSecureContext({ ca: trustedCAs() });
-        } catch (e) {
-            console.error("[ai] could not build the certificate list; using Node's defaults:", e.message);
-        }
-    }
+    const opts = { keepAlive: false, rejectUnauthorized: !insecureMode() };
+    if (!insecureMode() && trustedContext()) opts.secureContext = trustedContext();
     agent = new https.Agent(opts);
     return agent;
 };
@@ -119,6 +177,11 @@ const fixedLookup = (address) => {
         if (options && options.all) return cb(null, [{ address, family }]);
         return cb(null, address, family);
     };
+};
+
+const configuredAddress = () => {
+    const address = String(process.env.ZEMEN_AI_ADDRESS || "").trim();
+    return address && net.isIP(address) ? address : "";
 };
 
 const CERT_CODES = new Set([
@@ -135,19 +198,28 @@ const CERT_CODES = new Set([
 ]);
 const NETWORK_CODES = new Set(["ECONNREFUSED", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ECONNRESET", "EPIPE"]);
 
+const stageOf = (err) => {
+    const code = (err && err.code) || "";
+    if (code === "ENOTFOUND" || code === "EAI_AGAIN") return "dns";
+    if (CERT_CODES.has(code) || /certificate/i.test((err && err.message) || "")) return "tls";
+    if (NETWORK_CODES.has(code) || (err && err.message === "timed out")) return "connect";
+    return "request";
+};
+
 // One sentence an admin can act on.
 const explain = (err, url) => {
     const host = url.hostname;
     const port = url.port || (url.protocol === "http:" ? 80 : 443);
     const code = (err && err.code) || "";
     const message = (err && err.message) || "";
-    if (code === "ENOTFOUND" || code === "EAI_AGAIN") {
+    const stage = stageOf(err);
+    if (stage === "dns") {
         return `The portal server cannot find ${host} in DNS (${code}). Add it to the server's DNS or hosts file, or set ZEMEN_AI_ADDRESS to Zemen AI's IP address in the backend .env.`;
     }
-    if (NETWORK_CODES.has(code) || message === "timed out") {
+    if (stage === "connect") {
         return `The portal server cannot connect to ${host} on port ${port} (${code || "timed out"}). A firewall between the portal server and Zemen AI is the usual cause.`;
     }
-    if (CERT_CODES.has(code) || /certificate/i.test(message)) {
+    if (stage === "tls") {
         return `The portal server does not trust Zemen AI's certificate (${code || message}). Install the bank's root and intermediate CA certificates on the server, or put them in a PEM file and set ZEMEN_AI_CA_FILE; ZEMEN_AI_TLS_INSECURE=true is the last resort.`;
     }
     return `${code || "Error"}: ${message}`.slice(0, 240);
@@ -162,18 +234,33 @@ const briefBody = (text) =>
         .trim()
         .slice(0, 200);
 
-const unavailable = (res, detail) =>
+const unavailable = (res, detail, source, upstream) =>
     res.status(502).json({
         error: true,
         message: "Zemen AI could not answer right now. Please try again shortly.",
         detail,
+        source,
+        upstream,
+        relay: RELAY,
     });
+
+const sendOptions = (payload, extra = {}) => ({
+    method: "POST",
+    headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(payload),
+        Accept: "text/event-stream, application/json;q=0.9, */*;q=0.8",
+        "User-Agent": "ZemenSelfService/1.0 (Ask AI relay)",
+    },
+    ...extra,
+});
 
 // ---------------------------------------------------------------------------
 // POST /chat
 // ---------------------------------------------------------------------------
 
 router.post("/chat", auth, roleCheck(["user", "admin"]), (req, res) => {
+    res.set("X-AI-Relay", RELAY);
     const body = req.body || {};
     const query = String(body.query || "").trim();
     if (!query) return res.status(400).json({ error: true, message: "Please type a question." });
@@ -198,44 +285,50 @@ router.post("/chat", auth, roleCheck(["user", "admin"]), (req, res) => {
         url = new URL(AI_URL);
     } catch (e) {
         console.error("[ai] ZEMEN_AI_URL is not a valid URL:", AI_URL);
-        return unavailable(res, `ZEMEN_AI_URL is not a valid URL: ${AI_URL}`);
+        return unavailable(res, `ZEMEN_AI_URL is not a valid URL: ${AI_URL}`, "portal-server", {
+            stage: "config",
+        });
     }
 
     const payload = JSON.stringify({ query, history });
     const secure = url.protocol !== "http:";
     const lib = secure ? https : http;
-    const address = String(process.env.ZEMEN_AI_ADDRESS || "").trim();
-
-    const options = {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            "Content-Length": Buffer.byteLength(payload),
-            Accept: "text/event-stream, application/json;q=0.9, */*;q=0.8",
-            "User-Agent": "ZemenSelfService/1.0 (Ask AI relay)",
-        },
-        timeout: TIMEOUT_MS,
-    };
+    const options = sendOptions(payload, { timeout: TIMEOUT_MS });
     if (secure) options.agent = httpsAgent();
-    if (address && net.isIP(address)) options.lookup = fixedLookup(address);
+    const address = configuredAddress();
+    if (address) options.lookup = fixedLookup(address);
+
+    // Set once the connection (and TLS handshake) is up: a timeout after that
+    // is Zemen AI not answering, not the network.
+    let connected = false;
 
     const upstream = lib.request(url, options, (up) => {
         if (up.statusCode !== 200) {
             let text = "";
             up.setEncoding("utf8");
             up.on("data", (chunk) => {
-                if (text.length < 2000) text += chunk;
+                if (text.length < 4000) text += chunk;
             });
             up.on("end", () => {
                 const said = briefBody(text);
+                const raw = {
+                    status: up.statusCode,
+                    content_type: up.headers["content-type"] || "",
+                    server: up.headers.server || "",
+                    body: text.slice(0, 1000),
+                };
                 console.error(`[ai] Zemen AI answered ${up.statusCode}: ${said}`);
+                remember({ source: "zemen-ai", stage: "http", ...raw, body: said });
                 if (res.headersSent) return;
                 if (up.statusCode === 429) {
-                    return res
-                        .status(429)
-                        .json({ error: true, message: "Zemen AI is busy right now. Please wait a minute and try again." });
+                    return res.status(429).json({
+                        error: true,
+                        message: "Zemen AI is busy right now. Please wait a minute and try again.",
+                        source: "zemen-ai",
+                        upstream: raw,
+                    });
                 }
-                return unavailable(res, `Zemen AI answered HTTP ${up.statusCode}${said ? `: ${said}` : ""}`);
+                return unavailable(res, `Zemen AI answered HTTP ${up.statusCode}${said ? `: ${said}` : ""}`, "zemen-ai", raw);
             });
             return;
         }
@@ -252,12 +345,23 @@ router.post("/chat", auth, roleCheck(["user", "admin"]), (req, res) => {
         up.on("error", () => res.end());
     });
 
+    upstream.on("socket", (socket) => {
+        socket.once(secure ? "secureConnect" : "connect", () => {
+            connected = true;
+        });
+    });
     upstream.on("timeout", () => upstream.destroy(new Error("timed out")));
     upstream.on("error", (err) => {
         if (err.message === "client closed") return;
-        const detail = explain(err, url);
+        const silent = connected && err.message === "timed out";
+        const detail = silent
+            ? `Zemen AI accepted the connection but sent no answer within ${TIMEOUT_MS / 1000} s.`
+            : explain(err, url);
+        const source = silent ? "zemen-ai" : "portal-server";
+        const raw = { stage: silent ? "response" : stageOf(err), code: err.code || "", message: err.message };
         console.error(`[ai] Zemen AI request failed (${err.code || "no code"}): ${err.message} — ${detail}`);
-        if (!res.headersSent) return unavailable(res, detail);
+        remember({ source, ...raw, detail });
+        if (!res.headersSent) return unavailable(res, detail, source, raw);
         if (!res.writableEnded) {
             res.write(`event: error\ndata: ${JSON.stringify({ message: "The answer was interrupted." })}\n\n`);
             res.end();
@@ -270,6 +374,296 @@ router.post("/chat", auth, roleCheck(["user", "admin"]), (req, res) => {
     });
 
     upstream.end(payload);
+});
+
+// ---------------------------------------------------------------------------
+// GET /diagnose — admins: where exactly does it fail?
+// ---------------------------------------------------------------------------
+
+const errorOf = (e) => ({ code: (e && e.code) || "", message: (e && e.message) || String(e) });
+
+const certName = (o) => (o ? [o.CN, o.O].filter(Boolean).join(", ") : "");
+
+const timed = async (step, fn) => {
+    const started = Date.now();
+    try {
+        const out = await fn();
+        return { step, ms: Date.now() - started, ...out };
+    } catch (e) {
+        return { step, ok: false, ms: Date.now() - started, error: errorOf(e) };
+    }
+};
+
+const timeoutError = (what, seconds) => Object.assign(new Error(`${what} within ${seconds} s`), { code: "ETIMEDOUT" });
+
+const checkDns = async (host) => {
+    const address = configuredAddress();
+    if (address) return { ok: true, ips: [address], result: `not looked up: ZEMEN_AI_ADDRESS=${address}` };
+    if (net.isIP(host)) return { ok: true, ips: [host], result: "the URL is an IP address" };
+    const all = await dns.promises.lookup(host, { all: true });
+    const ips = all.map((a) => a.address);
+    return { ok: true, ips, result: ips.join(", ") };
+};
+
+const connectOnce = (ip, port) =>
+    new Promise((resolve, reject) => {
+        const socket = net.connect({ host: ip, port });
+        socket.setTimeout(10000);
+        socket.once("connect", () => {
+            socket.destroy();
+            resolve(ip);
+        });
+        socket.once("timeout", () => {
+            socket.destroy();
+            reject(timeoutError(`no answer from ${ip}:${port}`, 10));
+        });
+        socket.once("error", reject);
+    });
+
+// Every address the name has, in order, like the relay's own connection does.
+const checkTcp = async (ips, port) => {
+    const tried = [];
+    for (const ip of ips) {
+        try {
+            await connectOnce(ip, port);
+            return {
+                ok: true,
+                ip,
+                result: `connected to ${ip}:${port}${tried.length ? ` (after ${tried.join("; ")})` : ""}`,
+            };
+        } catch (e) {
+            tried.push(`${ip}: ${e.code || e.message}`);
+            if (tried.length === ips.length) {
+                const err = new Error(`could not connect on port ${port} — ${tried.join("; ")}`);
+                err.code = e.code;
+                throw err;
+            }
+        }
+    }
+    throw new Error("no address to connect to");
+};
+
+// Completes the handshake even with an untrusted certificate, so the report
+// can show who issued it and why this server does not trust it.
+const checkTls = (host, ip, port) =>
+    new Promise((resolve, reject) => {
+        const opts = { host: ip, port, rejectUnauthorized: false };
+        if (!net.isIP(host)) opts.servername = host;
+        if (trustedContext()) opts.secureContext = trustedContext();
+        const socket = tls.connect(opts, () => {
+            const cert = socket.getPeerCertificate(true) || {};
+            const chain = [];
+            const seen = new Set();
+            for (let c = cert; c && c.subject && !seen.has(c.fingerprint256); c = c.issuerCertificate) {
+                seen.add(c.fingerprint256);
+                chain.push({ subject: certName(c.subject), issuer: certName(c.issuer), valid_to: c.valid_to });
+            }
+            const hostError = net.isIP(host) ? null : tls.checkServerIdentity(host, cert);
+            const trusted = socket.authorized && !hostError;
+            resolve({
+                ok: trusted,
+                trusted,
+                result: trusted
+                    ? "certificate trusted"
+                    : `certificate NOT trusted: ${socket.authorizationError || (hostError && hostError.code) || "unknown"}`,
+                authorization_error: socket.authorizationError
+                    ? String(socket.authorizationError)
+                    : hostError
+                    ? hostError.code || hostError.message
+                    : "",
+                protocol: socket.getProtocol(),
+                certificate: {
+                    subject: certName(cert.subject),
+                    issuer: certName(cert.issuer),
+                    valid_from: cert.valid_from,
+                    valid_to: cert.valid_to,
+                    names: cert.subjectaltname || "",
+                },
+                chain,
+            });
+            socket.end();
+        });
+        socket.setTimeout(10000, () => {
+            socket.destroy();
+            reject(timeoutError("no TLS handshake", 10));
+        });
+        socket.once("error", reject);
+    });
+
+// One real question. If this server does not trust the certificate, the check
+// is skipped for this one test only, so the report still shows what Zemen AI
+// itself answers.
+const checkHttp = (url, skipCertificateCheck) =>
+    new Promise((resolve, reject) => {
+        const payload = JSON.stringify({ query: "hello", history: [] });
+        const secure = url.protocol !== "http:";
+        const lib = secure ? https : http;
+        const options = sendOptions(payload, { timeout: 15000 });
+        if (secure) {
+            options.agent = skipCertificateCheck
+                ? new https.Agent({ keepAlive: false, rejectUnauthorized: false })
+                : httpsAgent();
+        }
+        const address = configuredAddress();
+        if (address) options.lookup = fixedLookup(address);
+
+        let settled = false;
+        const request = lib.request(url, options, (up) => {
+            let body = "";
+            up.setEncoding("utf8");
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                request.destroy();
+                const type = String(up.headers["content-type"] || "");
+                resolve({
+                    ok: up.statusCode === 200 && /event-stream/.test(type),
+                    result: `Zemen AI answered HTTP ${up.statusCode} (${type || "no content type"})`,
+                    status: up.statusCode,
+                    certificate_check_skipped: !!skipCertificateCheck,
+                    headers: {
+                        "content-type": type,
+                        server: up.headers.server || "",
+                        "access-control-allow-origin": up.headers["access-control-allow-origin"] || "",
+                        "ratelimit-remaining": up.headers["ratelimit-remaining"] || "",
+                    },
+                    body: body.slice(0, 1500),
+                });
+            };
+            // A streamed answer can run for a minute; the first seconds are enough.
+            const timer = setTimeout(finish, 6000);
+            up.on("data", (chunk) => {
+                body += chunk;
+                if (body.length >= 1500) finish();
+            });
+            up.on("end", finish);
+            up.on("error", finish);
+        });
+        request.on("timeout", () => request.destroy(timeoutError("no answer", 15)));
+        request.on("error", (e) => {
+            if (!settled) {
+                settled = true;
+                reject(e);
+            }
+        });
+        request.end(payload);
+    });
+
+const verdictFor = ({ url, steps, http: httpStep, tlsStep, ip, port }) => {
+    const failed = steps.find((s) => s.ok === false && s.step !== "tls" && s.step !== "http");
+    if (failed && failed.step === "dns") {
+        return {
+            source: "portal-server",
+            summary: `The portal server cannot look up ${url.hostname} (${failed.error.code}). Zemen AI was never contacted. Fix DNS on the portal server, or set ZEMEN_AI_ADDRESS=<Zemen AI's IP, e.g. 10.1.1.143> in the backend .env.`,
+        };
+    }
+    if (failed && failed.step === "tcp") {
+        return {
+            source: "network",
+            summary: `The portal server cannot open a connection to ${url.hostname} (${ip}) on port ${port} (${failed.error.code || failed.error.message}). Zemen AI was never reached: a firewall or route between the portal server and Zemen AI blocks it. Ask the network team to allow port ${port} to ${ip} from the portal server.`,
+        };
+    }
+    if (tlsStep && tlsStep.error) {
+        return {
+            source: "network",
+            summary: `The connection opened, but the secure handshake with Zemen AI failed (${tlsStep.error.code || tlsStep.error.message}).`,
+        };
+    }
+    // With ZEMEN_AI_TLS_INSECURE=true an untrusted certificate is not what fails.
+    const untrusted = tlsStep && tlsStep.trusted === false && !insecureMode();
+    if (httpStep && httpStep.error) {
+        return {
+            source: httpStep.error.code === "ETIMEDOUT" ? "zemen-ai" : "network",
+            summary: `Zemen AI was reached but the question failed: ${httpStep.error.code || ""} ${httpStep.error.message}.`.trim(),
+        };
+    }
+    if (httpStep && httpStep.status !== 200) {
+        return {
+            source: "zemen-ai",
+            summary: `Zemen AI itself refused the question: it answered HTTP ${httpStep.status}${httpStep.body ? ` — "${briefBody(httpStep.body)}"` : ""}. The portal server reached it fine; this answer comes from the Zemen AI server.${untrusted ? " (Separately, this server does not trust its certificate either.)" : ""}`,
+        };
+    }
+    if (untrusted) {
+        const why = tlsStep.authorization_error;
+        const issuer = tlsStep.certificate && tlsStep.certificate.issuer;
+        return {
+            source: "portal-server",
+            summary: `Zemen AI works (it answered HTTP ${httpStep ? httpStep.status : "?"} when the certificate check was skipped), but Node on the portal server does not trust its certificate: ${why}${issuer ? `, issued by "${issuer}"` : ""}. Every question fails at that check. Fix on the portal server: put the issuing CA certificates (root + intermediate) in a PEM file and set ZEMEN_AI_CA_FILE=<path> in the backend .env, or as a last resort ZEMEN_AI_TLS_INSECURE=true.`,
+        };
+    }
+    return {
+        source: "none",
+        summary: "Everything works from the portal server: Zemen AI answered HTTP 200 with a streamed answer. If employees still see errors, look at the recent failures below.",
+    };
+};
+
+router.get("/diagnose", auth, roleCheck(["admin"]), async (req, res) => {
+    res.set("X-AI-Relay", RELAY);
+    const onDisk = readCommit();
+    const build = {
+        relay: RELAY,
+        running_commit: RUNNING.commit,
+        disk_commit: onDisk.commit,
+        branch: onDisk.branch,
+        restart_needed: RUNNING.commit !== onDisk.commit,
+        started_at: STARTED_AT,
+        node: process.version,
+        windows_certificate_store: typeof tls.getCACertificates === "function",
+    };
+    const config = {
+        url: AI_URL,
+        address: configuredAddress() || "",
+        ca_file: process.env.ZEMEN_AI_CA_FILE || "",
+        tls_insecure: insecureMode(),
+    };
+
+    let url;
+    try {
+        url = new URL(AI_URL);
+    } catch (e) {
+        return res.json({
+            error: false,
+            data: {
+                build,
+                config,
+                steps: [],
+                verdict: { source: "portal-server", summary: `ZEMEN_AI_URL is not a valid URL: ${AI_URL}` },
+                recent_failures: failures,
+            },
+        });
+    }
+    const secure = url.protocol !== "http:";
+    const port = Number(url.port) || (secure ? 443 : 80);
+
+    const steps = [];
+    const dnsStep = await timed("dns", () => checkDns(url.hostname));
+    steps.push(dnsStep);
+    let tlsStep = null;
+    let httpStep = null;
+    let tcpStep = null;
+    if (dnsStep.ok) {
+        tcpStep = await timed("tcp", () => checkTcp(dnsStep.ips, port));
+        steps.push(tcpStep);
+        if (tcpStep.ok) {
+            if (secure) {
+                tlsStep = await timed("tls", () => checkTls(url.hostname, tcpStep.ip, port));
+                steps.push(tlsStep);
+            }
+            if (!tlsStep || !tlsStep.error) {
+                const skip = secure && !insecureMode() && tlsStep && tlsStep.trusted === false;
+                httpStep = await timed("http", () => checkHttp(url, skip));
+                steps.push(httpStep);
+            }
+        }
+    }
+
+    const ip = (tcpStep && tcpStep.ip) || (dnsStep.ips || []).join(", ") || url.hostname;
+    const verdict = verdictFor({ url, steps, http: httpStep, tlsStep, ip, port });
+    if (build.restart_needed) {
+        verdict.restart = `The site folder has commit ${onDisk.commit} but this process is still running ${RUNNING.commit}. Restart the IIS site (or recycle its application pool) so the new code runs.`;
+    }
+    return res.json({ error: false, data: { build, config, steps, verdict, recent_failures: failures } });
 });
 
 export default router;
