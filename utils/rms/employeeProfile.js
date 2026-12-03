@@ -351,10 +351,17 @@ SELECT  HrisUserId      = d.UserId,
         Department      = dp.Name,
         Division        = dv.Name,
         Section         = sc.Name,
-        TerminationDate = CONVERT(char(10), d.TerminationDate, 23)
+        TerminationDate = CONVERT(char(10), d.TerminationDate, 23),
+        EmploymentDate  = CONVERT(char(10), d.EmploymentDate, 23),
+        ProbationDays   = d.ProbationDays,
+        Gender          = d.Sex,
+        JobGrade        = g.Name,
+        JobCategory     = jc.Category
 FROM dbo.EmployeeDetail d
 LEFT JOIN dbo.EmployeeExperience cr     ON cr.Id = @CurrentPostingId
 LEFT JOIN dbo.luPosition p              ON p.Id = cr.Position
+LEFT JOIN dbo.luJobGrade g              ON g.Id = p.Grade
+LEFT JOIN dbo.luJobCategory jc          ON jc.Id = p.Category
 CROSS APPLY (SELECT SectionId    = COALESCE(cr.Section,  p.Section)) s0
 LEFT JOIN dbo.luSection sc              ON sc.Id = s0.SectionId
 CROSS APPLY (SELECT DivisionId   = COALESCE(cr.Division, p.Division, sc.Division)) d0
@@ -365,7 +372,9 @@ WHERE d.UserId = @UserId;
 `;
 
 // -> { employee_id, name, first_name, father_name, grandfather_name, position,
-//      department, division, section, terminated } or null when HRIS has no
+//      department, division, section, terminated, employment_date ('YYYY-MM-DD'),
+//      probation_days, gender ('Male' | 'Female' | ''), job_grade (e.g. 'VIII',
+//      'V Level II'), job_category } or null when HRIS has no
 // record. Throws when HRIS cannot be reached; the caller decides what that means.
 //
 // department falls back to the division for the few postings that carry no
@@ -393,5 +402,10 @@ export const loadEmployeeIdentity = async (pool, login, employeeId) => {
         division: r.Division || "",
         section: r.Section || "",
         terminated: !!r.TerminationDate,
+        employment_date: r.EmploymentDate || "",
+        probation_days: r.ProbationDays == null ? null : Number(r.ProbationDays),
+        gender: r.Gender || "",
+        job_grade: r.JobGrade || "",
+        job_category: r.JobCategory || "",
     };
 };

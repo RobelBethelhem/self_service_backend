@@ -28,6 +28,8 @@ import FaqRoutes from "./routes/rms/Faq.js"
 import ProfileRoutes from "./routes/rms/Profile.js"
 import MedicalClaimRoutes from "./routes/rms/MedicalClaim.js"
 import ZemenAiRoutes from "./routes/rms/ZemenAi.js"
+import MarriageAllowanceRoutes, { startScheduler as startMarriageAllowanceScheduler } from "./routes/rms/MarriageAllowance.js"
+import FaqAnalyticsRoutes from "./routes/rms/FaqAnalytics.js"
 // Exit clearance — independent module; see routes/rms/Clearance.js.
 import ClearanceRoutes from "./routes/rms/Clearance.js"
 import { startScheduler as startClearanceScheduler } from "./utils/rms/clearanceService.js"
@@ -909,6 +911,8 @@ app.use("/zbss/api/users", userRoutes);
   app.use("/zbss/api/profile", ProfileRoutes);
   app.use("/zbss/api/medical-claim", MedicalClaimRoutes);
   app.use("/zbss/api/ai", ZemenAiRoutes);
+  app.use("/zbss/api/marriage-allowance", MarriageAllowanceRoutes);
+  app.use("/zbss/api/faq-analytics", FaqAnalyticsRoutes);
   app.use("/zbss/api/clearance", ClearanceRoutes);
 
  
@@ -966,6 +970,8 @@ const port = process.env.PORT || 8081;
 app.listen(port, () => console.log(`Listening on Port ${port}...`));
 // Opens clearances on their release date and sends sign-off reminders.
 startClearanceScheduler();
+// Sends scheduled marriage allowance requests on the first eligible day.
+startMarriageAllowanceScheduler();
 
 
 

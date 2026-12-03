@@ -11,13 +11,15 @@ import tls from "tls";
 import { fileURLToPath } from "url";
 import auth from "../../middleware/rms/auth.js";
 import roleCheck from "../../middleware/rms/roleCheck.js";
+import { createAnswerCapture, recordAiTurn, sessionIdFrom } from "../../utils/rms/aiConversationLog.js";
 
 // Ask AI — relays an employee's question to Zemen AI (the bank's internal
 // policy assistant) and streams its answer back as server-sent events.
 //
 // The browser cannot call Zemen AI itself: that server only allows its own
 // origin (Access-Control-Allow-Origin: https://zemenai.zemenbank.com), so the
-// portal backend relays. Nothing is stored here.
+// portal backend relays. Each question and its answer is kept for FAQ
+// Analytics (models/rms/AiConversation.js); employees are told so in the panel.
 //
 // Environment (all optional, in the backend .env):
 //   ZEMEN_AI_URL            default https://zemenai.zemenbank.com/api/chat
@@ -693,10 +695,39 @@ router.post("/chat", auth, roleCheck(["user", "admin"]), (req, res) => {
     let current = null; // the request to Zemen AI in flight
     let clientGone = false;
 
+    // The question and what Zemen AI answered, kept for FAQ Analytics
+    // (utils/rms/aiConversationLog.js). Logged once, whatever the outcome.
+    const startedAt = Date.now();
+    const sessionId = sessionIdFrom(body.session_id, req.user._id);
+    const capture = createAnswerCapture();
+    let logged = false;
+    const logTurn = (status, error) => {
+        if (logged) return;
+        logged = true;
+        capture.finish();
+        let outcome = status;
+        let why = error || capture.error() || "";
+        if (status === "answered" && (why || !capture.answer())) {
+            outcome = "failed";
+            why = why || "No answer came back.";
+        }
+        recordAiTurn({
+            userId: req.user._id,
+            sessionId,
+            question: query,
+            answer: capture.answer(),
+            citations: capture.citations(),
+            status: outcome,
+            error: why || undefined,
+            ms: Date.now() - startedAt,
+        }).catch((e) => console.error("[ai] conversation not logged:", e.message));
+    };
+
     // The employee closed the panel or pressed Stop: stop asking Zemen AI too.
     res.on("close", () => {
         if (res.writableEnded) return;
         clientGone = true;
+        logTurn("stopped");
         if (current) current.destroy(new Error("client closed"));
     });
 
@@ -710,6 +741,7 @@ router.post("/chat", auth, roleCheck(["user", "admin"]), (req, res) => {
             });
             up.on("end", () => {
                 const said = briefBody(text);
+                logTurn("failed", `Zemen AI answered HTTP ${up.statusCode}${said ? `: ${said}` : ""}`);
                 const raw = {
                     status: up.statusCode,
                     content_type: up.headers["content-type"] || "",
@@ -740,9 +772,18 @@ router.post("/chat", auth, roleCheck(["user", "admin"]), (req, res) => {
             "X-Accel-Buffering": "no",
         });
         res.flushHeaders();
-        up.on("data", (chunk) => res.write(chunk));
-        up.on("end", () => res.end());
-        up.on("error", () => res.end());
+        up.on("data", (chunk) => {
+            res.write(chunk);
+            capture.push(chunk);
+        });
+        up.on("end", () => {
+            res.end();
+            logTurn("answered");
+        });
+        up.on("error", () => {
+            res.end();
+            logTurn("failed", "The answer was interrupted.");
+        });
     };
 
     // Zemen AI could not be asked. `connected`: the connection (and TLS
@@ -755,6 +796,7 @@ router.post("/chat", auth, roleCheck(["user", "admin"]), (req, res) => {
             ? `Zemen AI accepted the connection but sent no answer within ${TIMEOUT_MS / 1000} s.`
             : `${explain(err, url)}${note ? ` ${note}` : ""}`;
         const source = silent ? "zemen-ai" : "portal-server";
+        logTurn("failed", detail);
         const raw = { stage: silent ? "response" : stageOf(err), code: err.code || "", message: err.message };
         if (fix) raw.chain_fix = publicFix(fix);
         console.error(`[ai] Zemen AI request failed (${err.code || "no code"}): ${err.message} — ${detail}`);
