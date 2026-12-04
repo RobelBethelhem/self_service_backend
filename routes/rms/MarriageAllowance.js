@@ -11,6 +11,7 @@ import MarriageAllowanceCounter from "../../models/rms/MarriageAllowanceCounter.
 import PushNotificationService from "../../utils/rms/pushNotificationService.js";
 import { getReportPool } from "../../utils/rms/hrisReportPool.js";
 import { loadEmployeeIdentity } from "../../utils/rms/employeeProfile.js";
+import { getPaymentApprovers, savePaymentApprovers } from "../../utils/rms/paymentApprovers.js";
 import {
     DEFAULT_SETTINGS,
     GRADE_OPS,
@@ -27,8 +28,10 @@ import {
 //   Employee  files it; before the waiting period after hire is over the
 //             portal can keep it and send it by itself on the first eligible day
 //   HR        any admin                                check / return  "Checked by"
-//   Approver  MarriageAllowanceSettings.approvers (<=2) approve / return "Approved by"
-//   Finance   MarriageAllowanceSettings.finance_users  approve (prints letter + certificate)
+//   Approver  PaymentApprovers.approvers (<=2)       approve / return "Approved by"
+//   Finance   PaymentApprovers.finance_users          approve (prints letter + certificate)
+// Approvers and finance staff are shared with the other payment requests
+// (utils/rms/paymentApprovers.js); this module's settings edit them there.
 // Nobody acts on their own request, and whoever checked a request cannot also
 // approve it. Every transition is one conditional update on the current
 // status, so two people clicking at once cannot both act.
@@ -130,8 +133,11 @@ const identityFields = (who) => ({
 });
 
 const getSettings = async () => {
-    const s = await MarriageAllowanceSettings.findOne({ key: "default" }).lean();
-    return { ...DEFAULT_SETTINGS, ...(s || {}) };
+    const [s, shared] = await Promise.all([
+        MarriageAllowanceSettings.findOne({ key: "default" }).lean(),
+        getPaymentApprovers(),
+    ]);
+    return { ...DEFAULT_SETTINGS, ...(s || {}), approvers: shared.approvers, finance_users: shared.finance_users };
 };
 
 const flagsFor = (req, me, settings) => ({
@@ -794,6 +800,7 @@ router.put("/admin/settings", auth, roleCheck(["admin"]), async (req, res) => {
         if (unknown.length) return bad(`Not a portal user: ${unknown.join(", ")}`);
 
         const me = await whoAmI(req);
+        await savePaymentApprovers({ approvers, finance_users }, me ? me.login : "");
         await MarriageAllowanceSettings.findOneAndUpdate(
             { key: "default" },
             {
@@ -803,8 +810,6 @@ router.put("/admin/settings", auth, roleCheck(["admin"]), async (req, res) => {
                     position_days,
                     position_keywords,
                     grade_rules,
-                    approvers,
-                    finance_users,
                     updated_by: me ? me.login : "",
                     updated_at: new Date(),
                 },

@@ -17,12 +17,14 @@ import MedicalClaimCounter from "../../models/rms/MedicalClaimCounter.js";
 import PushNotificationService from "../../utils/rms/pushNotificationService.js";
 import { getReportPool } from "../../utils/rms/hrisReportPool.js";
 import { loadEmployeeIdentity } from "../../utils/rms/employeeProfile.js";
+import { getPaymentApprovers, savePaymentApprovers } from "../../utils/rms/paymentApprovers.js";
 
 // Medical reimbursement (cash-back) claims — see models/rms/MedicalClaim.js
 // for the flow. Who may act:
 //   HR        any admin                         approve / return   (pending_hr)
 //   Director  MedicalClaimSettings.director_user approve / return  (pending_director)
-//   Finance   MedicalClaimSettings.finance_users mark paid only     (pending_finance)
+//   Finance   PaymentApprovers.finance_users     mark paid only     (pending_finance)
+//             (shared with Marriage Allowance and Cash Indemnity — utils/rms/paymentApprovers.js)
 // Nobody acts on their own claim. Every transition is a single conditional
 // update on the current status, so two people clicking at once cannot both act.
 //
@@ -142,13 +144,16 @@ const identityFields = (who) => ({
 });
 
 const getSettings = async () => {
-    const s = await MedicalClaimSettings.findOne({ key: "default" }).lean();
+    const [s, shared] = await Promise.all([
+        MedicalClaimSettings.findOne({ key: "default" }).lean(),
+        getPaymentApprovers(),
+    ]);
     return {
         director_user: "",
-        finance_users: [],
         coverage_self: 100,
         coverage_family: 90,
         ...(s || {}),
+        finance_users: shared.finance_users,
     };
 };
 
@@ -535,12 +540,12 @@ router.put("/admin/settings", auth, roleCheck(["admin"]), async (req, res) => {
         }
 
         const me = await whoAmI(req);
+        await savePaymentApprovers({ finance_users: finance }, me ? me.login : "");
         await MedicalClaimSettings.findOneAndUpdate(
             { key: "default" },
             {
                 $set: {
                     director_user: director,
-                    finance_users: finance,
                     coverage_self,
                     coverage_family,
                     updated_by: me ? me.login : "",

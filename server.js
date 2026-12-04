@@ -29,6 +29,7 @@ import ProfileRoutes from "./routes/rms/Profile.js"
 import MedicalClaimRoutes from "./routes/rms/MedicalClaim.js"
 import ZemenAiRoutes from "./routes/rms/ZemenAi.js"
 import MarriageAllowanceRoutes, { startScheduler as startMarriageAllowanceScheduler } from "./routes/rms/MarriageAllowance.js"
+import CashIndemnityRoutes from "./routes/rms/CashIndemnity.js"
 import FaqAnalyticsRoutes from "./routes/rms/FaqAnalytics.js"
 // Exit clearance — independent module; see routes/rms/Clearance.js.
 import ClearanceRoutes from "./routes/rms/Clearance.js"
@@ -912,6 +913,7 @@ app.use("/zbss/api/users", userRoutes);
   app.use("/zbss/api/medical-claim", MedicalClaimRoutes);
   app.use("/zbss/api/ai", ZemenAiRoutes);
   app.use("/zbss/api/marriage-allowance", MarriageAllowanceRoutes);
+  app.use("/zbss/api/cash-indemnity", CashIndemnityRoutes);
   app.use("/zbss/api/faq-analytics", FaqAnalyticsRoutes);
   app.use("/zbss/api/clearance", ClearanceRoutes);
 

@@ -409,3 +409,50 @@ export const loadEmployeeIdentity = async (pool, login, employeeId) => {
         job_category: r.JobCategory || "",
     };
 };
+
+// ---------------------------------------------------------------------------
+// Positions held in the bank, oldest first — the same EmployeeExperience rows
+// (ExperienceType 1) the experience letter lists. Used by Cash Indemnity to
+// see when an employee moved out of a cash position.
+// ---------------------------------------------------------------------------
+
+export const POSITION_HISTORY_SQL = `
+SET NOCOUNT ON;
+
+DECLARE @UserId int;
+
+SELECT TOP (1) @UserId = up.UserId
+FROM dbo.UserProfile up
+LEFT JOIN dbo.EmployeeDetail d ON d.UserId = up.UserId
+WHERE up.UserName = @Login
+ORDER BY CASE WHEN d.UserId IS NULL THEN 1 ELSE 0 END, up.UserId DESC;
+
+IF @UserId IS NULL AND NULLIF(@EmployeeId, '') IS NOT NULL
+    SELECT TOP (1) @UserId = UserId FROM dbo.EmployeeDetail WHERE EmployeeId = @EmployeeId;
+
+SELECT  PostingId = e.Id,
+        Position  = RTRIM(p.Postion),
+        FromDate  = CONVERT(char(10), e.[From], 23),
+        ToDate    = CONVERT(char(10), e.[To], 23)
+FROM dbo.EmployeeExperience e
+LEFT JOIN dbo.luPosition p ON p.Id = e.Position
+WHERE e.UserId = @UserId AND e.ExperienceType = 1
+ORDER BY e.[From], e.Id;
+`;
+
+// -> [{ id, position, from: 'YYYY-MM-DD', to: 'YYYY-MM-DD' | null }]
+export const loadPositionHistory = async (pool, login, employeeId) => {
+    const result = await pool
+        .request()
+        .input("Login", String(login || "").slice(0, 250))
+        .input("EmployeeId", String(employeeId || "").trim().slice(0, 250))
+        .query(POSITION_HISTORY_SQL);
+    const sets = result.recordsets || [];
+    const rows = sets[sets.length - 1] || [];
+    return rows.map(tidyRow).map((r) => ({
+        id: r.PostingId,
+        position: r.Position || "",
+        from: r.FromDate || null,
+        to: r.ToDate || null,
+    }));
+};
